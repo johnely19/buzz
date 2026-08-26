@@ -22,15 +22,26 @@
 /// design. Tyler's ruling: "try 5 and lower if needed."
 pub const OPENCLAW_MAX_PARALLELISM: u32 = 5;
 
+/// Maximum parallelism for Node-backed local ACP adapters.
+///
+/// Codex and Claude keep one resident Node process tree per worker slot. A
+/// high requested value is therefore paid in process count and RSS even while
+/// the slots are idle. Three preserves real cross-channel concurrency without
+/// allowing one managed identity to reserve a machine-sized worker pool.
+pub const NODE_ACP_MAX_PARALLELISM: u32 = 3;
+
 /// Return the maximum allowed parallelism for the given harness command, or
 /// `None` when the harness has no cap.
 ///
 /// Keyed on [`super::discovery::normalize_command_identity`] so path prefixes,
 /// the `.exe` suffix on Windows, and other cosmetic differences are ignored.
 pub fn harness_max_parallelism(command: &str) -> Option<u32> {
-    match super::discovery::normalize_command_identity(command).as_str() {
+    let normalized = super::discovery::normalize_command_identity(command);
+    match normalized.as_str() {
         "openclaw" => Some(OPENCLAW_MAX_PARALLELISM),
-        _ => None,
+        _ => super::discovery::known_acp_runtime(&normalized).and_then(|runtime| {
+            matches!(runtime.id, "codex" | "claude").then_some(NODE_ACP_MAX_PARALLELISM)
+        }),
     }
 }
 
@@ -155,27 +166,54 @@ mod tests {
 
     #[test]
     fn policy_table() {
-        let cap = super::OPENCLAW_MAX_PARALLELISM;
+        let openclaw_cap = super::OPENCLAW_MAX_PARALLELISM;
+        let node_cap = super::NODE_ACP_MAX_PARALLELISM;
 
-        // harness_max_parallelism: openclaw variants → Some(cap); others → None.
-        assert_eq!(super::harness_max_parallelism("openclaw"), Some(cap));
+        // harness_max_parallelism: bounded harness variants → Some(cap); others → None.
+        assert_eq!(
+            super::harness_max_parallelism("openclaw"),
+            Some(openclaw_cap)
+        );
         assert_eq!(
             super::harness_max_parallelism("/usr/local/bin/openclaw"),
-            Some(cap)
+            Some(openclaw_cap)
         );
-        assert_eq!(super::harness_max_parallelism("openclaw.exe"), Some(cap));
+        assert_eq!(
+            super::harness_max_parallelism("openclaw.exe"),
+            Some(openclaw_cap)
+        );
         assert_eq!(
             super::harness_max_parallelism(r"C:\Tools\openclaw.exe"),
-            Some(cap)
+            Some(openclaw_cap)
+        );
+        assert_eq!(super::harness_max_parallelism("codex-acp"), Some(node_cap));
+        assert_eq!(
+            super::harness_max_parallelism("/opt/bin/claude-agent-acp"),
+            Some(node_cap)
+        );
+        assert_eq!(
+            super::harness_max_parallelism("Claude Code"),
+            Some(node_cap)
         );
         assert_eq!(super::harness_max_parallelism("goose"), None);
         assert_eq!(super::harness_max_parallelism("buzz-agent"), None);
         assert_eq!(super::harness_max_parallelism(""), None);
 
-        // effective_parallelism: openclaw clamps above cap, honors at/below; goose passes through.
-        assert_eq!(super::effective_parallelism("openclaw", cap + 5), cap);
-        assert_eq!(super::effective_parallelism("openclaw", cap), cap);
-        assert_eq!(super::effective_parallelism("openclaw", cap - 2), cap - 2);
+        // effective_parallelism: bounded harnesses clamp; goose passes through.
+        assert_eq!(
+            super::effective_parallelism("openclaw", openclaw_cap + 5),
+            openclaw_cap
+        );
+        assert_eq!(
+            super::effective_parallelism("openclaw", openclaw_cap),
+            openclaw_cap
+        );
+        assert_eq!(
+            super::effective_parallelism("openclaw", openclaw_cap - 2),
+            openclaw_cap - 2
+        );
+        assert_eq!(super::effective_parallelism("codex-acp", 24), node_cap);
+        assert_eq!(super::effective_parallelism("claude-code", 10), node_cap);
         assert_eq!(super::effective_parallelism("goose", 99), 99);
         assert_eq!(super::effective_parallelism("buzz-agent", 32), 32);
     }
@@ -194,6 +232,15 @@ mod tests {
             "BUZZ_ACP_AGENTS for openclaw with parallelism 10 must be \"5\""
         );
         assert_eq!(super::acp_agents_value("goose", 10), "10");
+    }
+
+    /// The production spawn seam refuses excess resident Node-backed workers,
+    /// while an uncapped harness remains an explicit negative control.
+    #[test]
+    fn acp_agents_value_node_adapters_refuse_over_cap_but_goose_does_not() {
+        assert_eq!(super::acp_agents_value("codex-acp", 24), "3");
+        assert_eq!(super::acp_agents_value("claude-agent-acp", 10), "3");
+        assert_eq!(super::acp_agents_value("goose", 24), "24");
     }
 
     // ── Override-direction: summary seam agreement ────────────────────────────
