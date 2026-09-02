@@ -618,6 +618,11 @@ pub async fn cmd_send_message(
     // bugs for agent and human users alike.
     p.content = read_or_stdin(&p.content)?;
     validate_content_size(&p.content)?;
+    if p.content.is_empty() && p.files.is_empty() {
+        return Err(CliError::Usage(
+            "--content must not be byte-empty unless --file is provided".into(),
+        ));
+    }
     if let Some(ref r) = p.reply_to {
         validate_hex64(r)?;
     }
