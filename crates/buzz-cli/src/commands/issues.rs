@@ -488,14 +488,26 @@ pub async fn cmd_get_issue(client: &BuzzClient, event: &str) -> Result<(), CliEr
     Ok(())
 }
 
-pub async fn cmd_list_issues(
+/// Query a repository's issues (kind 1621) with `--limit` applied
+/// client-side, never on the wire.
+///
+/// The relay applies a filter's `limit` to the community-wide kind-1621
+/// recency window in SQL and re-applies the `#a` repo filter in memory only
+/// after that cap, so a relay-side `limit` returns a sliding recent-time
+/// subset of the repo — its size tracks *other* repos' filing traffic —
+/// instead of the repo's first N issues. This queries without a relay-side
+/// limit and truncates the relay's deterministic order
+/// (`created_at DESC, id ASC`) to the first N, making `--limit N` exactly
+/// the first N elements of the no-limit result (and the whole queue when
+/// N ≥ its size).
+pub async fn list_issues_json(
     client: &BuzzClient,
     repo_owner: &str,
     repo_id: &str,
     author: Option<&str>,
     label: Option<&str>,
     limit: Option<u32>,
-) -> Result<(), CliError> {
+) -> Result<Vec<serde_json::Value>, CliError> {
     validate_hex64(repo_owner)?;
     validate_repo_id(repo_id)?;
 
@@ -512,12 +524,30 @@ pub async fn cmd_list_issues(
     if let Some(l) = label {
         filter["#t"] = serde_json::json!([l]);
     }
-    if let Some(n) = limit {
-        filter["limit"] = serde_json::json!(n);
-    }
+    // Deliberately no `limit` here: the cap below is applied client-side, on
+    // the relay's deterministic order, after the full repo scope returns.
 
     let resp = client.query(&filter).await?;
-    println!("{resp}");
+    let events: Vec<serde_json::Value> = serde_json::from_str(&resp)
+        .map_err(|e| CliError::Other(format!("failed to parse query response: {e}")))?;
+    Ok(match limit {
+        Some(n) => events.into_iter().take(n as usize).collect(),
+        None => events,
+    })
+}
+
+pub async fn cmd_list_issues(
+    client: &BuzzClient,
+    repo_owner: &str,
+    repo_id: &str,
+    author: Option<&str>,
+    label: Option<&str>,
+    limit: Option<u32>,
+) -> Result<(), CliError> {
+    let events = list_issues_json(client, repo_owner, repo_id, author, label, limit).await?;
+    let out = serde_json::to_string(&events)
+        .map_err(|e| CliError::Other(format!("failed to serialize issues: {e}")))?;
+    println!("{out}");
     Ok(())
 }
 
